@@ -1,7 +1,7 @@
 <x-app-layout>
 <x-slot name="title">Analytics — FreshTrack</x-slot>
 
-<div x-data="analyticsController()" x-init="init()">
+<div x-data="analyticsController()">
 
 {{-- Loading Overlay --}}
 <div x-show="loading" class="fixed inset-0 bg-white/70 backdrop-blur-sm z-50 flex items-center justify-center">

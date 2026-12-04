@@ -36,15 +36,11 @@ class ForecastController extends Controller
         set_time_limit(600);
 
         $weatherError = null;
-        if ($weather->isConfigured()) {
-            try {
-                $weather->syncForecast();
-                Cache::forget('weather.current');
-            } catch (\Throwable $e) {
-                $weatherError = $e->getMessage();
-            }
-        } else {
-            $weatherError = 'OPENWEATHER_API_KEY is not set; using stored/average weather.';
+        try {
+            $weather->syncForecast(); // OpenWeather if a key is set, otherwise Open-Meteo (no key)
+            Cache::forget('weather.current');
+        } catch (\Throwable $e) {
+            $weatherError = $e->getMessage();
         }
 
         $results = [];
@@ -102,10 +98,12 @@ class ForecastController extends Controller
 
         $horizon = $daily->count();
 
-        // Actual sales for the same number of days before today, aligned to the forecast days
-        $actuals = $this->dailySales($today->copy()->subDays($horizon), $today->copy()->subDay());
-        $lastPeriod = collect(range($horizon, 1))->map(fn ($n) => round($actuals['revenue'][$today->copy()->subDays($n)->toDateString()] ?? 0, 2));
-        $recentQty = $this->recentQtyByItem($today, 7);
+        // Compare with the most recent recorded week: yesterday, or the last day sales were logged
+        // (the vendor logbook ends 2024-12-31, so "the last 7 calendar days" would be empty).
+        $refEnd = $this->lastSalesDay($today) ?? $today->copy()->subDay();
+        $actuals = $this->dailySales($refEnd->copy()->subDays($horizon - 1), $refEnd);
+        $lastPeriod = collect(range($horizon - 1, 0))->map(fn ($n) => round($actuals['revenue'][$refEnd->copy()->subDays($n)->toDateString()] ?? 0, 2));
+        $recentQty = $this->recentQtyByItem($refEnd->copy()->addDay(), 7);
 
         $fruits = $forecasts->groupBy('fruit_name')->map(function ($rows, $name) use ($recentQty) {
             $first = $rows->first();
@@ -136,6 +134,17 @@ class ForecastController extends Controller
         $lastRevenue = $lastPeriod->sum();
         $change = $lastRevenue > 0 ? ($predictedRevenue - $lastRevenue) / $lastRevenue * 100 : null;
 
+        // Weather is shown next to the forecast (not a model input); attach each day's outlook
+        $weather = $this->weatherBlock($today);
+        $weatherByDate = collect($weather['forecast'])->keyBy('date');
+        $daily = $daily->map(fn ($d) => array_merge($d, [
+            'temperature' => $weatherByDate[$d['date']]['temperature'] ?? $d['temperature'],
+            'temp_max' => $weatherByDate[$d['date']]['temp_max'] ?? null,
+            'humidity' => $weatherByDate[$d['date']]['humidity'] ?? $d['humidity'],
+            'rainfall' => $weatherByDate[$d['date']]['rainfall'] ?? $d['rainfall'],
+            'condition' => $weatherByDate[$d['date']]['condition'] ?? null,
+        ]))->values();
+
         return response()->json([
             'success' => true,
             'has_forecast' => true,
@@ -151,9 +160,119 @@ class ForecastController extends Controller
             ],
             'daily' => $daily,
             'last_period' => $lastPeriod,
+            'reference_end' => $refEnd->toDateString(),
             'fruits' => $fruits,
-            'weather' => $this->weatherBlock($today),
+            'weather' => $weather,
+            'insights' => $this->insights($daily, $fruits, $today, $refEnd),
         ]);
+    }
+
+    /**
+     * Plain-language insights from the sales forecast read together with the weather outlook.
+     * Weather is not a model input, so weather insights are advisories (handling, display,
+     * restocking), not changes to the predicted numbers.
+     *
+     * @return array<int, array{type: string, tone: string, title: string, text: string}>
+     */
+    private function insights($daily, $fruits, Carbon $today, Carbon $refEnd): array
+    {
+        $out = [];
+        $add = function (string $type, string $tone, string $title, string $text) use (&$out) {
+            $out[] = compact('type', 'tone', 'title', 'text');
+        };
+        $dayName = fn ($d) => Carbon::parse($d['date'])->format('l, M j');
+        $kg = fn ($v) => number_format((float) $v, 0) . ' kg';
+        $peso = fn ($v) => '₱' . number_format((float) $v, 0);
+
+        // 1. Busiest / slowest day of the forecast and its weather
+        $peak = $daily->sortByDesc('revenue')->first();
+        $low = $daily->sortBy('revenue')->first();
+        if ($peak) {
+            $w = $peak['temperature'] !== null
+                ? sprintf(' Weather: %s, about %d°C%s.', strtolower($peak['condition'] ?? 'mixed'), round($peak['temperature']),
+                    ($peak['rainfall'] ?? 0) >= 1 ? sprintf(', %.1f mm rain', $peak['rainfall']) : '')
+                : '';
+            $add('sales', 'violet', 'Busiest day: ' . $dayName($peak),
+                "Expected {$peso($peak['revenue'])} ({$kg($peak['qty'])}). Have full stock on display that morning.{$w}");
+        }
+        if ($low && $peak && $low['date'] !== $peak['date']) {
+            $add('sales', 'gray', 'Slowest day: ' . $dayName($low),
+                "Expected {$peso($low['revenue'])}. A good day for a smaller delivery or to clear older batches.");
+        }
+
+        // 2. Rain: may reduce walk-in buyers at an open stall
+        $rainy = $daily->filter(fn ($d) => ($d['rainfall'] ?? 0) >= 5);
+        if ($rainy->isNotEmpty()) {
+            $names = $rainy->map(fn ($d) => Carbon::parse($d['date'])->format('D') . sprintf(' (%.0f mm)', $d['rainfall']))->implode(', ');
+            $rainRevenue = $rainy->sum('revenue');
+            $add('weather', 'blue', 'Rain expected: ' . $names,
+                "The forecast expects {$peso($rainRevenue)} on these days based on past sales patterns. Heavy rain can keep buyers away, so order fast-spoiling fruit (papaya, rambutan, lanzones) conservatively and keep stock covered and dry.");
+        }
+
+        // 3. Heat: faster ripening and spoilage
+        $hot = $daily->filter(fn ($d) => ($d['temp_max'] ?? $d['temperature'] ?? 0) >= 32);
+        if ($hot->isNotEmpty()) {
+            $names = $hot->map(fn ($d) => Carbon::parse($d['date'])->format('D'))->implode(', ');
+            $add('weather', 'red', 'Hot days ahead: ' . $names,
+                'High temperatures speed up ripening. Sell older batches first (FIFO), keep fruit in the shade, and avoid over-ordering soft fruit like mango and papaya for these days.');
+        }
+
+        // 4. Humidity: mould risk for thin-skinned fruit
+        $humid = $daily->filter(fn ($d) => ($d['humidity'] ?? 0) >= 85);
+        if ($humid->count() >= 2) {
+            $add('weather', 'amber', 'Very humid week (' . $humid->count() . ' days ≥ 85% RH)',
+                'Humidity encourages mould on rambutan, lanzones and mangosteen. Check these batches daily and keep air flowing around the crates.');
+        }
+
+        // 5. Pleasant weather on a high-demand day
+        $good = $daily->filter(fn ($d) => $d['temperature'] !== null && ($d['rainfall'] ?? 0) < 1 && ($d['temp_max'] ?? $d['temperature']) < 32)
+            ->sortByDesc('revenue')->first();
+        if ($good && (!$peak || $good['date'] !== $peak['date'] || $rainy->isEmpty())) {
+            $add('weather', 'green', 'Best selling conditions: ' . $dayName($good),
+                "Dry and comfortable weather on a day with {$peso($good['revenue'])} expected. A good day for promos or a bigger display.");
+        }
+
+        // 6. Top fruits and restock needs
+        $top = collect($fruits)->take(3)->pluck('fruit')->implode(', ');
+        if ($top) {
+            $add('sales', 'violet', 'Top demand this week', "{$top} lead the forecast. Prioritise these in the next order.");
+        }
+        $short = collect($fruits)->filter(fn ($f) => $f['stock'] < $f['predicted_total']);
+        if ($short->isNotEmpty()) {
+            $list = $short->take(4)->map(fn ($f) => $f['fruit'] . ' (' . number_format($f['predicted_total'] - $f['stock'], 0) . ' ' . $f['unit'] . ')')->implode(', ');
+            $add('stock', 'amber', $short->count() . ' fruit(s) below forecast demand', "Restock to cover the next {$daily->count()} days: {$list}" . ($short->count() > 4 ? ', …' : '') . '.');
+        }
+
+        // 7. Weekend vs weekday pattern learned from the sales history
+        $weekend = $daily->filter(fn ($d) => Carbon::parse($d['date'])->isWeekend());
+        $weekday = $daily->reject(fn ($d) => Carbon::parse($d['date'])->isWeekend());
+        if ($weekend->isNotEmpty() && $weekday->isNotEmpty() && $weekday->avg('revenue') > 0) {
+            $diff = ($weekend->avg('revenue') - $weekday->avg('revenue')) / $weekday->avg('revenue') * 100;
+            if (abs($diff) >= 3) {
+                $add('sales', 'violet', sprintf('Weekends %s%.0f%% vs weekdays', $diff > 0 ? '+' : '', $diff),
+                    $diff > 0 ? 'Your sales history shows busier weekends. Schedule deliveries for Friday/Saturday morning.'
+                              : 'Your sales history shows quieter weekends. Keep weekend orders smaller.');
+            }
+        }
+
+        // 8. Data freshness
+        $gap = $refEnd->diffInDays($today->copy()->subDay());
+        if ($gap >= 7) {
+            $add('data', 'gray', 'Forecast is based on the sales logbook',
+                "The last recorded sale is {$refEnd->format('M j, Y')}. Predictions follow your weekly and long-term patterns; log new sales in the POS so the forecast tracks current demand.");
+        }
+
+        return $out;
+    }
+
+    /** Last local date with a completed sale on or before yesterday. */
+    private function lastSalesDay(Carbon $today): ?Carbon
+    {
+        $max = DB::table('sales_transactions')->where('type', 'sale')->where('status', 'completed')
+            ->where('created_at', '<', $today->copy()->setTimezone(config('app.timezone')))
+            ->max('created_at');
+
+        return $max ? Carbon::parse($max, config('app.timezone'))->setTimezone(config('services.openweather.timezone'))->startOfDay() : null;
     }
 
     /**
@@ -237,7 +356,7 @@ class ForecastController extends Controller
         $forecastError = null;
         $service = app(WeatherService::class);
 
-        if ($service->isConfigured()) {
+        if ($service->isConfigured() || config('services.openweather.history_fallback') === 'open-meteo') {
             try {
                 Cache::remember('weather.forecast.sync', now()->addHours(3), fn () => $service->syncForecast());
             } catch (\Throwable $e) {
@@ -254,6 +373,15 @@ class ForecastController extends Controller
             $forecastError = $error;
         }
 
+        // Keep the 7-day outlook fresh even if nobody pressed Refresh today
+        if (!WeatherData::where('date', $today->toDateString())->exists()) {
+            try {
+                Cache::remember('weather.synced.' . $today->toDateString(), now()->addHours(3), fn () => $service->syncForecast());
+            } catch (\Throwable $e) {
+                $error = $error ?? $e->getMessage();
+            }
+        }
+
         $weatherDays = WeatherData::where('date', '>=', $today->toDateString())->orderBy('date')->limit(7)->get();
         $latestForecast = $weatherDays->where('is_forecast', true)->sortByDesc('updated_at')->first();
         $forecastUpdatedAt = $latestForecast?->updated_at?->toIso8601String();
@@ -264,9 +392,11 @@ class ForecastController extends Controller
             ->map(fn ($w) => [
                 'date' => $w->date->toDateString(),
                 'label' => $w->date->format('D'),
-                'temperature' => $w->temperature,
-                'humidity' => $w->humidity,
-                'rainfall' => $w->rainfall,
+                'temperature' => $this->floatOrNull($w->temperature),
+                'temp_min' => $this->floatOrNull($w->temp_min),
+                'temp_max' => $this->floatOrNull($w->temp_max),
+                'humidity' => $this->floatOrNull($w->humidity),
+                'rainfall' => $this->floatOrNull($w->rainfall),
                 'condition' => $w->condition,
             ]);
 

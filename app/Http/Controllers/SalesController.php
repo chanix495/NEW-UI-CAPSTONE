@@ -35,8 +35,7 @@ class SalesController extends Controller
         $salesQuery = SalesTransaction::with(['salesItems.inventoryItem', 'salesItems.inventoryBatch.inventoryItem', 'user'])
             ->where('payment_method', '!=', 'adjustment') // Exclude adjustments
             ->where('type', 'sale') // Exclude spoilage/wastage write-offs
-            ->where('created_at', '>=', $dayStart)
-            ->where('created_at', '<', $nextDayStart);
+            ->when(isset($validated['date']), fn ($q) => $q->where('created_at', '>=', $dayStart)->where('created_at', '<', $nextDayStart));
 
         $sales = $salesQuery
             ->orderByDesc('created_at')

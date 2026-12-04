@@ -1,4 +1,4 @@
-﻿<x-app-layout>
+<x-app-layout>
 <x-slot name="title">Sales — FreshTrack</x-slot>
 
 <div x-data="salesData('{{ $selectedDate }}')" x-init="init()">
@@ -189,7 +189,7 @@
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-6 py-4 border-t border-gray-100 bg-gray-50/50">
         <p class="text-[12.5px] text-gray-500">
             Showing <span class="font-bold text-gray-800">{{ $sales->firstItem() ?? 0 }}–{{ $sales->lastItem() ?? 0 }}</span>
-            of <span class="font-bold text-gray-800">{{ $sales->total() }}</span> transactions
+            of <span class="font-bold text-gray-800">{{ number_format($sales->total()) }}</span> transactions
         </p>
         @if($sales->lastPage() > 1)
             @php

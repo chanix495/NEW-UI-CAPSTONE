@@ -12,7 +12,7 @@
         <div>
             <h1 class="text-[26px] font-black text-gray-900">AI Sales Forecast</h1>
             <p class="text-[13.5px] text-gray-500 mt-0.5">
-                SARIMAX demand model with OpenWeather variables
+                SARIMA demand model on your sales history · weather shown for insights
                 <template x-if="run"><span> · Trained <span x-text="fmtDate(run.trained_at)"></span></span></template>
                 <template x-if="summary.accuracy != null"><span> · <span x-text="summary.accuracy.toFixed(1)"></span>% accuracy</span></template>
             </p>
@@ -38,7 +38,7 @@
 </template>
 <template x-if="weather.error">
     <div class="card p-4 mb-5 border-l-4 border-amber-400">
-        <p class="text-[12.5px] text-gray-600"><span class="font-semibold text-amber-600">OpenWeather:</span> <span x-text="weather.error"></span>. Future weather falls back to stored data or monthly averages.</p>
+        <p class="text-[12.5px] text-gray-600"><span class="font-semibold text-amber-600">Weather:</span> <span x-text="weather.error"></span>. The forecast still works; weather insights may be missing.</p>
     </div>
 </template>
 
@@ -49,7 +49,7 @@
 <template x-if="!loading && !hasForecast">
     <div class="card p-10 text-center">
         <p class="font-bold text-gray-900 text-[15px]">No forecast yet</p>
-        <p class="text-[13px] text-gray-500 mt-1">Click <b>Refresh Forecast</b> to train SARIMAX on your sales history and the weather data.</p>
+        <p class="text-[13px] text-gray-500 mt-1">Click <b>Refresh Forecast</b> to train the model on your sales history.</p>
         <p class="text-[12px] text-red-500 mt-2" x-show="run && run.message" x-text="run && run.message"></p>
     </div>
 </template>
@@ -85,51 +85,68 @@
     </div>
 </div>
 
-{{-- Weather strip --}}
-<div class="card p-5 mb-6 fade-up delay-2">
-    <div class="flex items-center justify-between mb-4">
-        <div>
-            <h3 class="font-bold text-gray-900 text-[15px]">Weather Outlook · <span x-text="weather.city"></span></h3>
-            <p class="text-[12px] text-gray-400 mt-0.5">Daily weather forecast · conditions can change</p>
+{{-- Sales forecast + weather, side by side --}}
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6 fade-up delay-2">
+    <div class="card p-6 lg:col-span-2">
+        <div class="flex items-center justify-between mb-5">
+            <div>
+                <h3 class="font-bold text-gray-900 text-[15px]">Sales Forecast</h3>
+                <p class="text-[12px] text-gray-400 mt-0.5">Predicted daily revenue with 95% confidence band, vs the last recorded <span x-text="daily.length"></span> days<template x-if="referenceEnd"><span> (to <span x-text="fmtDay(referenceEnd)"></span>)</span></template></p>
+            </div>
+            <span class="badge badge-violet text-[11px]">SARIMA</span>
         </div>
-        <template x-if="weather.current">
-            <div class="text-right">
-                <p class="text-[20px] font-black text-gray-900"><span x-text="weather.current.temperature"></span>°C</p>
-                <p class="text-[11.5px] text-gray-500 capitalize" x-text="weather.current.description + ' · ' + weather.current.humidity + '% RH'"></p>
-            </div>
-        </template>
+        <canvas id="forecastLineChart" height="150"></canvas>
     </div>
-    <div class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-2">
-        <template x-for="d in (weather.forecast || [])" :key="d.date">
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-3 text-center">
-                <p class="text-[11px] font-bold text-gray-500" x-text="d.label.split(' ')[0]"></p>
-                <p class="text-[16px] font-black text-gray-900 mt-1"><span x-text="d.temperature != null ? Math.round(d.temperature) : '—'"></span>°</p>
-                <p class="text-[11px] font-bold" :class="weatherTone(d)" x-text="weatherLabel(d)"></p>
-                <p class="text-[10.5px] text-gray-500" x-text="(d.humidity != null ? Math.round(d.humidity) : '—') + '% RH'"></p>
-                <p class="text-[10.5px] text-blue-600 font-semibold" x-text="(d.rainfall != null ? Number(d.rainfall).toFixed(1) : '—') + ' mm'"></p>
+
+    <div class="card p-6">
+        <div class="flex items-start justify-between mb-4">
+            <div>
+                <h3 class="font-bold text-gray-900 text-[15px]">Weather · <span x-text="weather.city"></span></h3>
+                <p class="text-[12px] text-gray-400 mt-0.5">7-day outlook, used for the insights below</p>
             </div>
-        </template>
-        <p x-show="!(weather.forecast || []).length" class="col-span-full py-4 text-center text-[12px] text-gray-400">
-            Weather forecast data is not available yet. Refresh the forecast after syncing weather data.
-        </p>
+            <template x-if="weather.current">
+                <div class="text-right">
+                    <p class="text-[20px] font-black text-gray-900"><span x-text="weatherIcon(weather.current.condition)"></span> <span x-text="weather.current.temperature"></span>°C</p>
+                    <p class="text-[11px] text-gray-500 capitalize" x-text="(weather.current.description || '') + ' · ' + weather.current.humidity + '% RH'"></p>
+                </div>
+            </template>
+        </div>
+        <div class="space-y-1.5">
+            <template x-for="d in daily" :key="d.date">
+                <div class="flex items-center gap-3 bg-gray-50 border border-gray-100 rounded-xl px-3 py-2">
+                    <span class="w-10 text-[12px] font-bold text-gray-600" x-text="d.label.split(' ')[0]"></span>
+                    <span class="text-[17px] w-6 text-center" x-text="weatherIcon(d.condition)"></span>
+                    <span class="w-12 text-[13px] font-black text-gray-900" x-text="d.temperature != null ? Math.round(d.temperature) + '°' : '—'"></span>
+                    <span class="w-14 text-[11px] text-blue-600 font-semibold" x-text="d.rainfall != null ? d.rainfall.toFixed(1) + ' mm' : '—'"></span>
+                    <span class="w-12 text-[11px] text-gray-500" x-text="d.humidity != null ? Math.round(d.humidity) + '%' : ''"></span>
+                    <span class="ml-auto text-[12px] font-bold text-violet-700" x-text="peso(d.revenue)" title="Forecast revenue"></span>
+                </div>
+            </template>
+        </div>
+        <p class="text-[10.5px] text-gray-400 mt-3">Right column: forecast revenue for that day.</p>
     </div>
 </div>
 
-{{-- Charts --}}
-<div class="grid grid-cols-1 lg:grid-cols-2 gap-5 mb-6 fade-up delay-2">
-    <div class="card p-6">
-        <div class="flex items-center justify-between mb-5">
-            <div><h3 class="font-bold text-gray-900 text-[15px]">Revenue Forecast</h3><p class="text-[12px] text-gray-400 mt-0.5">Predicted daily revenue vs the previous period</p></div>
-            <span class="badge badge-violet text-[11px]">Line Chart</span>
+{{-- Insights --}}
+<div class="card p-6 mb-6 fade-up delay-3" x-show="insights.length">
+    <div class="flex items-center justify-between mb-4">
+        <div>
+            <h3 class="font-bold text-gray-900 text-[15px]">Insights</h3>
+            <p class="text-[12px] text-gray-400 mt-0.5">The sales forecast read together with the weather outlook</p>
         </div>
-        <canvas id="forecastLineChart" height="160"></canvas>
+        <span class="badge badge-green text-[11px]" x-text="insights.length + ' insights'"></span>
     </div>
-    <div class="card p-6">
-        <div class="flex items-center justify-between mb-5">
-            <div><h3 class="font-bold text-gray-900 text-[15px]">95% Confidence Band</h3><p class="text-[12px] text-gray-400 mt-0.5">SARIMAX upper & lower forecast bounds</p></div>
-            <span class="badge badge-blue text-[11px]">Area Chart</span>
-        </div>
-        <canvas id="forecastAreaChart" height="160"></canvas>
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+        <template x-for="(ins, i) in insights" :key="i">
+            <div class="rounded-xl border p-4" :class="insightClass(ins.tone)">
+                <div class="flex items-center gap-2 mb-1.5">
+                    <span class="text-[15px]" x-text="insightIcon(ins.type)"></span>
+                    <span class="text-[10.5px] uppercase tracking-wide font-bold opacity-70" x-text="ins.type"></span>
+                </div>
+                <p class="font-bold text-gray-900 text-[13.5px]" x-text="ins.title"></p>
+                <p class="text-[12.5px] text-gray-600 mt-1 leading-relaxed" x-text="ins.text"></p>
+            </div>
+        </template>
     </div>
 </div>
 
@@ -182,27 +199,24 @@
 {{-- Model details --}}
 <div class="card overflow-hidden fade-up delay-4" x-show="modelRows.length">
     <div class="px-6 py-4 border-b border-gray-100">
-        <h3 class="font-bold text-gray-900 text-[15px]">Forecast Details by Fruit</h3>
-        <p class="text-[12px] text-gray-400 mt-0.5">Forecast error shows how far predictions were from actual sales; lower is better. Weather effects are estimates, not proof that weather caused a sales change.</p>
-        <p x-show="modelDetailsWarning" class="mt-2 text-[12px] font-semibold text-amber-700">Some results look incorrect, so they are hidden. Click “Refresh Forecast” above to try again. If they remain unavailable, the model could not make a reliable estimate.</p>
+        <h3 class="font-bold text-gray-900 text-[15px]">SARIMA Model Details</h3>
+        <p class="text-[12px] text-gray-400 mt-0.5">Order chosen by AIC per fruit, trained on sales history only. Accuracy = 1 − WAPE on the last 14 recorded days.</p>
     </div>
     <div class="overflow-x-auto">
         <table class="tbl w-full">
             <thead><tr>
-                <th class="text-left">Fruit</th><th class="text-left">Model setup</th><th class="text-left" title="Average difference between predicted and actual sales">Average error (kg)</th><th class="text-left" title="Error measure that gives extra weight to larger misses">Large-miss error (kg)</th><th class="text-left">Temperature effect</th><th class="text-left">Humidity effect</th><th class="text-left">Rain effect</th>
+                <th class="text-left">Fruit</th><th class="text-left">Order (p,d,q)(P,D,Q,s)</th><th class="text-left">MAE</th><th class="text-left">RMSE</th><th class="text-left">MAPE</th><th class="text-left">Accuracy</th><th class="text-left">Trained through</th>
             </tr></thead>
             <tbody>
             <template x-for="m in modelRows" :key="m.fruit">
                 <tr>
                     <td class="font-semibold text-gray-800 text-[13px]" x-text="m.fruit"></td>
                     <td class="text-[12.5px] text-gray-600 font-mono" x-text="'(' + m.order.join(',') + ')(' + m.seasonal_order.join(',') + ')'"></td>
-                    <td class="text-[12.5px] text-gray-600" x-text="m.diagnostics_valid ? Number(m.mae).toLocaleString('en-PH', {maximumFractionDigits: 2}) + ' kg' : 'Not available'"></td>
-                    <td class="text-[12.5px] text-gray-600" x-text="m.diagnostics_valid ? Number(m.rmse).toLocaleString('en-PH', {maximumFractionDigits: 2}) + ' kg' : 'Not available'"></td>
-                    <template x-for="w in ['temperature','humidity','rainfall']" :key="w">
-                        <td class="text-[12.5px]" :class="m.diagnostics_valid && m.weather_pvalues[w] < 0.05 ? 'font-bold text-gray-900' : 'text-gray-400'">
-                            <span x-text="m.diagnostics_valid ? (m.weather_coefficients[w] >= 0 ? '+' : '') + Number(m.weather_coefficients[w]).toLocaleString('en-PH', {maximumFractionDigits: 2}) + ' kg per typical change · ' + (m.weather_pvalues[w] < 0.05 ? 'strong' : 'limited') + ' evidence' : 'Not available'"></span>
-                        </td>
-                    </template>
+                    <td class="text-[12.5px] text-gray-600" x-text="m.mae + ' kg'"></td>
+                    <td class="text-[12.5px] text-gray-600" x-text="m.rmse + ' kg'"></td>
+                    <td class="text-[12.5px] text-gray-600" x-text="m.mape != null ? m.mape + '%' : '—'"></td>
+                    <td class="text-[12.5px] font-bold text-gray-900" x-text="m.accuracy + '%'"></td>
+                    <td class="text-[12.5px] text-gray-500" x-text="m.trained_through"></td>
                 </tr>
             </template>
             </tbody>
@@ -218,7 +232,7 @@
 function forecastPage() {
     return {
         loading: true, running: false, hasForecast: false, message: '', messageOk: true,
-        run: null, summary: {}, daily: [], lastPeriod: [], fruits: [], weather: {}, modelRows: [], modelDetailsWarning: false,
+        run: null, summary: {}, daily: [], lastPeriod: [], fruits: [], weather: {}, modelRows: [], modelDetailsWarning: false, insights: [], referenceEnd: null,
         charts: {},
 
         weatherLabel(day) {
@@ -254,6 +268,8 @@ function forecastPage() {
                     }));
                     this.lastPeriod = res.last_period;
                     this.fruits = res.fruits;
+                    this.insights = res.insights || [];
+                    this.referenceEnd = res.reference_end || null;
                     const perFruit = res.run?.metrics?.per_fruit || {};
                     this.modelRows = Object.entries(perFruit).map(([fruit, m]) => {
                         const forecast = this.fruits.find(item => item.fruit === fruit);
@@ -290,7 +306,7 @@ function forecastPage() {
                     body: JSON.stringify({ model: 'sales' }),
                 }).then(r => r.json());
                 this.messageOk = res.success;
-                this.message = res.success ? 'Forecast updated with the latest sales and weather.' : (res.message || 'Training failed');
+                this.message = res.success ? 'Forecast updated with the latest sales; weather outlook refreshed.' : (res.message || 'Training failed');
                 await this.load();
             } catch (e) {
                 this.message = 'Training failed: ' + e.message; this.messageOk = false;
@@ -307,14 +323,10 @@ function forecastPage() {
                            y: { grid: { color: gc }, border: { display: false }, ticks: { font: { size: 10 }, color: '#9CA3AF', callback: pesoTick } } };
 
             this.charts.line = new Chart(document.getElementById('forecastLineChart'), { type: 'line', data: { labels, datasets: [
-                { label: 'Predicted', data: this.daily.map(d => d.revenue), borderColor: '#7C3AED', backgroundColor: 'rgba(124,58,237,.08)', borderWidth: 2.5, fill: true, tension: .4, pointBackgroundColor: '#7C3AED', pointRadius: 4, pointHoverRadius: 7 },
-                { label: 'Previous ' + this.daily.length + ' days', data: this.lastPeriod, borderColor: '#D1D5DB', borderWidth: 1.5, borderDash: [5, 4], fill: false, tension: .4, pointRadius: 3 },
-            ] }, options: { responsive: true, plugins: { legend: { position: 'top', labels: { font: { size: 11 } } } }, scales: axes } });
-
-            this.charts.area = new Chart(document.getElementById('forecastAreaChart'), { type: 'line', data: { labels, datasets: [
-                { label: 'Upper Bound', data: this.daily.map(d => d.revenue_upper), borderColor: 'rgba(99,102,241,.3)', backgroundColor: 'rgba(99,102,241,.08)', fill: '+1', tension: .4, pointRadius: 0, borderWidth: 1 },
-                { label: 'Predicted', data: this.daily.map(d => d.revenue), borderColor: '#6366F1', backgroundColor: 'rgba(99,102,241,.12)', fill: false, tension: .4, pointBackgroundColor: '#6366F1', pointRadius: 4, borderWidth: 2.5 },
-                { label: 'Lower Bound', data: this.daily.map(d => d.revenue_lower), borderColor: 'rgba(99,102,241,.3)', fill: false, tension: .4, pointRadius: 0, borderWidth: 1 },
+                { label: 'Upper 95%', data: this.daily.map(d => d.revenue_upper), borderColor: 'rgba(124,58,237,.25)', backgroundColor: 'rgba(124,58,237,.08)', fill: '+1', tension: .4, pointRadius: 0, borderWidth: 1 },
+                { label: 'Predicted', data: this.daily.map(d => d.revenue), borderColor: '#7C3AED', backgroundColor: 'rgba(124,58,237,.08)', borderWidth: 2.5, fill: false, tension: .4, pointBackgroundColor: '#7C3AED', pointRadius: 4, pointHoverRadius: 7 },
+                { label: 'Lower 95%', data: this.daily.map(d => d.revenue_lower), borderColor: 'rgba(124,58,237,.25)', fill: false, tension: .4, pointRadius: 0, borderWidth: 1 },
+                { label: 'Last recorded ' + this.daily.length + ' days', data: this.lastPeriod, borderColor: '#9CA3AF', borderWidth: 1.5, borderDash: [5, 4], fill: false, tension: .4, pointRadius: 3 },
             ] }, options: { responsive: true, plugins: { legend: { position: 'top', labels: { font: { size: 11 } } } }, scales: axes } });
 
             const palette = ['#7C3AED','#10B981','#3B82F6','#8B5CF6','#EC4899','#F59E0B','#14B8A6','#EF4444','#6366F1','#84CC16'];
@@ -328,6 +340,13 @@ function forecastPage() {
         num(n) { return n == null ? '—' : Number(n).toLocaleString('en-PH', { maximumFractionDigits: 0 }); },
         peso(n) { return n == null ? '—' : '₱' + Number(n).toLocaleString('en-PH', { maximumFractionDigits: 0 }); },
         fmtDate(iso) { return new Date(iso).toLocaleString('en-PH', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); },
+        fmtDay(ymd) { return new Date(ymd + 'T00:00:00').toLocaleDateString('en-PH', { month: 'short', day: 'numeric', year: 'numeric' }); },
+        weatherIcon(c) { return ({ Clear: '☀️', Clouds: '⛅', Rain: '🌧️', Drizzle: '🌦️', Thunderstorm: '⛈️', Fog: '🌫️', Mist: '🌫️' })[c] || '🌡️'; },
+        insightIcon(t) { return ({ sales: '📈', weather: '🌦️', stock: '📦', data: 'ℹ️' })[t] || '💡'; },
+        insightClass(tone) {
+            return ({ violet: 'bg-violet-50 border-violet-100', blue: 'bg-blue-50 border-blue-100', red: 'bg-red-50 border-red-100',
+                      amber: 'bg-amber-50 border-amber-100', green: 'bg-green-50 border-green-100' })[tone] || 'bg-gray-50 border-gray-100';
+        },
     };
 }
 </script>

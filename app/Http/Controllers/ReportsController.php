@@ -31,11 +31,35 @@ class ReportsController extends Controller
     {
         $tz = $this->timezone();
         $now = Carbon::now($tz);
+        $appTz = config('app.timezone');
+        $appOffset = Carbon::now($appTz)->format('P');
+        $bizOffset = $now->format('P');
 
-        $periods = [['value' => $now->format('Y-m'), 'label' => $now->format('F Y')]];
-        for ($i = 1; $i <= 5; $i++) {
-            $m = $now->copy()->startOfMonth()->subMonthsNoOverflow($i);
-            $periods[] = ['value' => $m->format('Y-m'), 'label' => $m->format('F Y')];
+        // Build period options from actual recorded sales months (newest first)
+        $months = DB::table('sales_transactions')
+            ->where('status', 'completed')
+            ->where('type', 'sale')
+            ->selectRaw("DISTINCT DATE_FORMAT(CONVERT_TZ(created_at, ?, ?), '%Y-%m') as ym", [$appOffset, $bizOffset])
+            ->orderByDesc('ym')
+            ->pluck('ym')
+            ->filter();
+
+        $periods = [];
+        if ($months->isNotEmpty()) {
+            foreach ($months as $ym) {
+                $d = Carbon::createFromFormat('Y-m', $ym, $tz);
+                $periods[] = ['value' => $ym, 'label' => $d->format('F Y')];
+            }
+            $years = $months->map(fn ($ym) => substr($ym, 0, 4))->unique()->values();
+            foreach ($years as $y) {
+                $periods[] = ['value' => $y, 'label' => "Full Year {$y}"];
+            }
+        } else {
+            $periods[] = ['value' => $now->format('Y-m'), 'label' => $now->format('F Y')];
+            for ($i = 1; $i <= 5; $i++) {
+                $m = $now->copy()->startOfMonth()->subMonthsNoOverflow($i);
+                $periods[] = ['value' => $m->format('Y-m'), 'label' => $m->format('F Y')];
+            }
         }
         $periods[] = ['value' => 'last_30', 'label' => 'Last 30 days'];
 
@@ -563,12 +587,20 @@ class ReportsController extends Controller
         } elseif (preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', (string) $request->input('period'))) {
             $from = Carbon::createFromFormat('Y-m-d', $request->input('period') . '-01', $tz)->startOfDay();
             $to = $from->copy()->endOfMonth();
+        } elseif (preg_match('/^\d{4}$/', (string) $request->input('period'))) {
+            $year = (int) $request->input('period');
+            $from = Carbon::create($year, 1, 1, 0, 0, 0, $tz)->startOfDay();
+            $to = Carbon::create($year, 12, 31, 23, 59, 59, $tz)->endOfDay();
         } elseif ($request->input('period') === 'last_30') {
-            $to = $now->copy()->endOfDay();
-            $from = $now->copy()->subDays(29)->startOfDay();
+            $latest = DB::table('sales_transactions')->where('status', 'completed')->where('type', 'sale')->max('created_at');
+            $endRef = $latest ? Carbon::parse($latest, config('app.timezone'))->setTimezone($tz) : $now;
+            $to = $endRef->copy()->endOfDay();
+            $from = $endRef->copy()->subDays(29)->startOfDay();
         } else {
-            $from = $now->copy()->startOfMonth();
-            $to = $now->copy()->endOfMonth();
+            $latest = DB::table('sales_transactions')->where('status', 'completed')->where('type', 'sale')->max('created_at');
+            $ref = $latest ? Carbon::parse($latest, config('app.timezone'))->setTimezone($tz) : $now;
+            $from = $ref->copy()->startOfMonth();
+            $to = $ref->copy()->endOfMonth();
         }
 
         if ($to->gt($now)) {

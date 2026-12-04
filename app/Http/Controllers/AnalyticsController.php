@@ -39,10 +39,10 @@ class AnalyticsController extends Controller
     public function getKPIs(Request $request)
     {
         try {
-            // Get date range from request or default to last 30 days (rolling window)
-            $days = $request->input('days', 30);
-            $endDate = $this->analyticsReferenceDate();
-            $startDate = $endDate->copy()->subDays($days);
+            // Anchor to the latest completed sale so historical logbook data and live sales both work
+            $days = (int) $request->input('days', 30);
+            $endDate = $this->analyticsReferenceDate()->copy()->endOfDay();
+            $startDate = $endDate->copy()->subDays(max($days - 1, 0))->startOfDay();
 
             // Total revenue in period
             $totalRevenue = SalesTransaction::completed()
@@ -72,11 +72,7 @@ class AnalyticsController extends Controller
                 ->with('inventoryBatch')
                 ->get()
                 ->filter(function($item) {
-                    if ($item->inventoryBatch === null) {
-                        Log::warning('SalesItem ID ' . $item->id . ' has no inventoryBatch relation');
-                        return false;
-                    }
-                    return true;
+                    return $item->inventoryBatch !== null;
                 });
             
             $cogs = $salesItems->sum(function($item) {
@@ -250,7 +246,7 @@ class AnalyticsController extends Controller
             for ($i = 5; $i >= 0; $i--) {
                 $date = $referenceDate->copy()->startOfMonth()->subMonths($i);
                 $monthKey = $date->format('Y-m');
-                $labels[] = $date->format('M');
+                $labels[] = $date->format('M Y');
                 
                 $monthRevenue = $revenueByMonth->get($monthKey)?->revenue ?? 0;
                 $monthCogs = $cogsByMonth->get($monthKey) ?? 0;
@@ -568,7 +564,7 @@ class AnalyticsController extends Controller
             // Build labels (last 6 months)
             $labels = [];
             for ($i = 5; $i >= 0; $i--) {
-                $labels[] = $referenceDate->copy()->startOfMonth()->subMonths($i)->format('M');
+                $labels[] = $referenceDate->copy()->startOfMonth()->subMonths($i)->format('M Y');
             }
 
             // Build datasets
@@ -603,5 +599,15 @@ class AnalyticsController extends Controller
                 'datasets' => [],
             ]);
         }
+    }
+
+    /**
+     * Anchor analytics windows to the latest completed sale, or now() if no sales exist.
+     */
+    private function referenceDate(): Carbon
+    {
+        $maxDate = SalesTransaction::completed()->max('created_at');
+
+        return $maxDate ? Carbon::parse($maxDate) : Carbon::now();
     }
 }

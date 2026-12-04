@@ -41,6 +41,10 @@ class WeatherService
      */
     public function current(): array
     {
+        if (!$this->isConfigured()) {
+            return $this->currentFromOpenMeteo();
+        }
+
         $data = $this->get('/2.5/weather');
 
         return [
@@ -65,6 +69,11 @@ class WeatherService
      */
     public function syncForecast(): int
     {
+        // No OpenWeather key: use the free Open-Meteo forecast (no key needed)
+        if (!$this->isConfigured()) {
+            return $this->syncForecastFromOpenMeteo();
+        }
+
         $current = $this->get('/2.5/weather');
         $forecast = $this->get('/2.5/forecast');
 
@@ -225,6 +234,79 @@ class WeatherService
         }
 
         return $written;
+    }
+
+    /**
+     * Today + 6 days of daily weather from the Open-Meteo forecast API (free, no key).
+     * Used for display and insights next to the sales forecast.
+     */
+    private function syncForecastFromOpenMeteo(): int
+    {
+        $response = Http::timeout(20)->get('https://api.open-meteo.com/v1/forecast', [
+            'latitude' => $this->lat,
+            'longitude' => $this->lon,
+            'daily' => 'temperature_2m_mean,temperature_2m_min,temperature_2m_max,relative_humidity_2m_mean,precipitation_sum,weather_code',
+            'timezone' => $this->timezone,
+            'forecast_days' => 7,
+        ]);
+
+        if (!$response->successful()) {
+            throw new RuntimeException('Open-Meteo forecast request failed: ' . $response->body());
+        }
+
+        $daily = $response->json('daily');
+        $today = Carbon::now($this->timezone)->toDateString();
+        $written = 0;
+
+        foreach ($daily['time'] ?? [] as $i => $date) {
+            if ($daily['temperature_2m_mean'][$i] === null) {
+                continue;
+            }
+            WeatherData::updateOrCreate(['date' => $date], [
+                'temperature' => $daily['temperature_2m_mean'][$i],
+                'temp_min' => $daily['temperature_2m_min'][$i],
+                'temp_max' => $daily['temperature_2m_max'][$i],
+                'humidity' => $daily['relative_humidity_2m_mean'][$i] ?? 0,
+                'rainfall' => $daily['precipitation_sum'][$i] ?? 0,
+                'condition' => $this->conditionFromWmoCode($daily['weather_code'][$i] ?? null),
+                'is_forecast' => $date > $today,
+                'source' => 'open-meteo',
+            ]);
+            $written++;
+        }
+
+        WeatherData::where('date', '<', $today)->where('is_forecast', true)->update(['is_forecast' => false]);
+
+        return $written;
+    }
+
+    private function currentFromOpenMeteo(): array
+    {
+        $response = Http::timeout(20)->get('https://api.open-meteo.com/v1/forecast', [
+            'latitude' => $this->lat,
+            'longitude' => $this->lon,
+            'current' => 'temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code',
+            'timezone' => $this->timezone,
+        ]);
+
+        if (!$response->successful()) {
+            throw new RuntimeException('Open-Meteo current weather request failed: ' . $response->body());
+        }
+
+        $c = $response->json('current');
+        $condition = $this->conditionFromWmoCode($c['weather_code'] ?? null);
+
+        return [
+            'city' => config('services.openweather.city'),
+            'temperature' => round($c['temperature_2m'], 1),
+            'feels_like' => round($c['apparent_temperature'] ?? $c['temperature_2m'], 1),
+            'humidity' => $c['relative_humidity_2m'] ?? null,
+            'rainfall' => $c['precipitation'] ?? 0,
+            'condition' => $condition,
+            'description' => $condition ? strtolower($condition) : null,
+            'icon' => null,
+            'observed_at' => Carbon::parse($c['time'], $this->timezone)->toDateTimeString(),
+        ];
     }
 
     /** Map WMO weather codes to OpenWeather-style condition names. */
