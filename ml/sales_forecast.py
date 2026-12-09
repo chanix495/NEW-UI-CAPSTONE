@@ -196,6 +196,24 @@ def load_model(item_id):
     return meta if meta.get("uses_weather") is False else None
 
 
+def valid_model(meta, series):
+    """Reject missing, weather-driven, or numerically unstable saved fits so they are retrained."""
+    try:
+        if not meta or meta.get("uses_weather") is not False:
+            return False
+        metrics = meta["metrics"]
+        scale = max(float(series.quantile(0.99)), 1.0)
+        metric_values = [float(metrics["mae"]), float(metrics["rmse"]), float(metrics["accuracy"])]
+        if not np.isfinite(metric_values).all() or not 0 <= metric_values[2] <= 100:
+            return False
+        if float(metrics["mae"]) > scale * 5 or float(metrics["rmse"]) > scale * 10:
+            return False
+        params = np.asarray(list(meta["params"].values()), dtype=float)
+        return bool(np.isfinite(params).all())
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def forecast_item(meta, y, horizon):
     """Filter the latest history with the saved parameters (no re-estimation) and forecast."""
     model = build_model(y, meta["order"], meta["seasonal_order"])

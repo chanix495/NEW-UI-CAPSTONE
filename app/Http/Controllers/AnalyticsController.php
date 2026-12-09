@@ -23,14 +23,9 @@ class AnalyticsController extends Controller
 
     private function analyticsReferenceDate(): Carbon
     {
-        $referenceDate = Carbon::now();
         $latestSaleDate = SalesTransaction::completed()->max('created_at');
 
-        if ($latestSaleDate && Carbon::parse($latestSaleDate)->greaterThan($referenceDate)) {
-            $referenceDate = Carbon::parse($latestSaleDate);
-        }
-
-        return $referenceDate;
+        return $latestSaleDate ? Carbon::parse($latestSaleDate) : Carbon::now();
     }
 
     /**
@@ -599,15 +594,5 @@ class AnalyticsController extends Controller
                 'datasets' => [],
             ]);
         }
-    }
-
-    /**
-     * Anchor analytics windows to the latest completed sale, or now() if no sales exist.
-     */
-    private function referenceDate(): Carbon
-    {
-        $maxDate = SalesTransaction::completed()->max('created_at');
-
-        return $maxDate ? Carbon::parse($maxDate) : Carbon::now();
     }
 }
