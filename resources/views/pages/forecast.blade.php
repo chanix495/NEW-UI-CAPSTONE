@@ -88,14 +88,44 @@
 {{-- Sales forecast + weather, side by side --}}
 <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 mb-6 fade-up delay-2">
     <div class="card p-6 lg:col-span-2">
-        <div class="flex items-center justify-between mb-5">
+        <div class="flex flex-wrap items-start justify-between gap-3 mb-4">
             <div>
-                <h3 class="font-bold text-gray-900 text-[15px]">Sales Forecast</h3>
-                <p class="text-[12px] text-gray-400 mt-0.5">Predicted daily revenue with 95% confidence band, vs the last recorded <span x-text="daily.length"></span> days<template x-if="referenceEnd"><span> (to <span x-text="fmtDay(referenceEnd)"></span>)</span></template></p>
+                <div class="flex items-center gap-2">
+                    <h3 class="font-bold text-gray-900 text-[15px]">Sales Forecast</h3>
+                    <span class="badge badge-violet text-[11px]">SARIMAX</span>
+                </div>
+                <p class="text-[12px] text-gray-400 mt-0.5">
+                    <span x-text="selectedFruit === 'all' ? 'All fruits' : selectedFruit"></span> ·
+                    <span x-text="chartMetric === 'revenue' ? 'Predicted daily revenue' : 'Predicted daily demand (kg)'"></span>
+                    vs. last recorded <span x-text="daily.length"></span> days<template x-if="referenceEnd"><span> (to <span x-text="fmtDay(referenceEnd)"></span>)</span></template>
+                </p>
             </div>
-            <span class="badge badge-violet text-[11px]">SARIMA</span>
+            <div class="flex flex-wrap items-center gap-2">
+                <select x-model="selectedFruit" @change="drawLineChart()"
+                        class="text-[12px] font-semibold text-gray-700 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-violet-200">
+                    <option value="all">All Fruits</option>
+                    <template x-for="f in fruits" :key="f.fruit">
+                        <option :value="f.fruit" x-text="f.fruit"></option>
+                    </template>
+                </select>
+                <div class="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 text-[11.5px] font-semibold">
+                    <button type="button" @click="chartMetric = 'revenue'; drawLineChart()"
+                            :class="chartMetric === 'revenue' ? 'bg-white text-violet-700 shadow-xs' : 'text-gray-500 hover:text-gray-700'"
+                            class="px-2.5 py-1 rounded-md transition">₱ Revenue</button>
+                    <button type="button" @click="chartMetric = 'qty'; drawLineChart()"
+                            :class="chartMetric === 'qty' ? 'bg-white text-violet-700 shadow-xs' : 'text-gray-500 hover:text-gray-700'"
+                            class="px-2.5 py-1 rounded-md transition">kg Volume</button>
+                </div>
+                <button type="button" @click="showBand = !showBand; drawLineChart()"
+                        :class="showBand ? 'bg-violet-50 text-violet-700 border-violet-200' : 'bg-gray-50 text-gray-500 border-gray-200'"
+                        class="text-[11.5px] font-semibold border rounded-lg px-2.5 py-1.5 transition">
+                    95% Band
+                </button>
+            </div>
         </div>
-        <canvas id="forecastLineChart" height="150"></canvas>
+        <div class="relative h-[280px]">
+            <canvas id="forecastLineChart"></canvas>
+        </div>
     </div>
 
     <div class="card p-6">
@@ -166,12 +196,13 @@
     <div class="overflow-x-auto">
         <table class="tbl w-full">
             <thead><tr>
-                <th class="text-left">Fruit</th><th class="text-left">Current/Day</th><th class="text-left">Predicted/Day</th><th class="text-left">Δ Change</th><th class="text-left">Trend</th><th class="text-left">7-Day Demand (95% CI)</th><th class="text-left">Stock</th><th class="text-left">Accuracy</th><th class="text-left">Recommendation</th>
+                <th class="text-left">Fruit</th><th class="text-left">Season</th><th class="text-left">Current/Day</th><th class="text-left">Predicted/Day</th><th class="text-left">Δ Change</th><th class="text-left">Trend</th><th class="text-left">7-Day Demand (95% CI)</th><th class="text-left">Stock</th><th class="text-left">Accuracy</th><th class="text-left">Recommendation</th>
             </tr></thead>
             <tbody>
             <template x-for="f in fruits" :key="f.fruit">
                 <tr>
                     <td><div class="flex items-center gap-2"><div class="w-8 h-8 bg-gradient-to-br from-green-400 to-teal-500 rounded-xl flex items-center justify-center"><svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M20 7l-8-4-8 4m16 0l-8 4m8-4v10l-8 4m0-10L4 7m8 4v10M4 7v10l8 4"/></svg></div><span class="font-semibold text-gray-800 text-[13.5px]" x-text="f.fruit"></span></div></td>
+                    <td><span class="badge text-[11px]" :class="{'badge-green': f.season?.tone==='green', 'badge-amber': f.season?.tone==='amber', 'badge-violet': f.season?.tone==='blue', 'bg-gray-100 text-gray-600': !f.season || f.season.tone==='gray'}" x-text="f.season?.label || 'In Season'"></span></td>
                     <td class="text-gray-500 text-[13px]" x-text="f.current_per_day + ' ' + f.unit"></td>
                     <td class="font-bold text-gray-900" x-text="f.predicted_per_day + ' ' + f.unit"></td>
                     <td><span class="font-bold" :class="f.delta >= 0 ? 'text-green-600' : 'text-red-500'" x-text="(f.delta >= 0 ? '+' : '') + f.delta + ' ' + f.unit"></span></td>
@@ -188,7 +219,7 @@
                         </template>
                         <template x-if="f.model !== 'SARIMAX'"><span class="text-[11.5px] text-gray-400">Baseline (little history)</span></template>
                     </td>
-                    <td><span class="badge text-[11px]" :class="{'badge-green': f.recommendation.tone==='green', 'badge-amber': f.recommendation.tone==='amber', 'badge-red': f.recommendation.tone==='red'}" x-text="f.recommendation.text"></span></td>
+                    <td><span class="badge text-[11px]" :class="{'badge-green': f.recommendation.tone==='green', 'badge-amber': f.recommendation.tone==='amber', 'badge-red': f.recommendation.tone==='red', 'bg-gray-100 text-gray-600': f.recommendation.tone==='gray'}" x-text="f.recommendation.text"></span></td>
                 </tr>
             </template>
             </tbody>
@@ -199,8 +230,8 @@
 {{-- Model details --}}
 <div class="card overflow-hidden fade-up delay-4" x-show="modelRows.length">
     <div class="px-6 py-4 border-b border-gray-100">
-        <h3 class="font-bold text-gray-900 text-[15px]">SARIMA Model Details</h3>
-        <p class="text-[12px] text-gray-400 mt-0.5">Order chosen by AIC per fruit, trained on sales history only. Accuracy = 1 − WAPE on the last 14 recorded days.</p>
+        <h3 class="font-bold text-gray-900 text-[15px]">SARIMAX Model Details</h3>
+        <p class="text-[12px] text-gray-400 mt-0.5">Order chosen by AIC per fruit (weekly seasonality + annual Philippine harvest &amp; holiday features when ≥ 270 days of history). Accuracy = 1 − WAPE on the last 14 recorded days.</p>
     </div>
     <div class="overflow-x-auto">
         <table class="tbl w-full">
@@ -230,10 +261,12 @@
 @push('scripts')
 <script>
 function forecastPage() {
+    const charts = {}; // Chart.js instances (kept out of Alpine's reactive state)
     return {
         loading: true, running: false, hasForecast: false, message: '', messageOk: true,
-        run: null, summary: {}, daily: [], lastPeriod: [], fruits: [], weather: {}, modelRows: [], modelDetailsWarning: false, insights: [], referenceEnd: null,
-        charts: {},
+        run: null, summary: {}, daily: [], lastPeriod: [], lastPeriodQty: [], lastPeriodByFruit: {}, perFruitDaily: {},
+        fruits: [], weather: {}, modelRows: [], modelDetailsWarning: false, insights: [], referenceEnd: null,
+        selectedFruit: 'all', chartMetric: 'revenue', showBand: true,
 
         weatherLabel(day) {
             const condition = String(day.condition || '').toLowerCase();
@@ -266,8 +299,14 @@ function forecastPage() {
                         ...day,
                         condition: weatherByDate.get(day.date)?.condition || null,
                     }));
-                    this.lastPeriod = res.last_period;
+                    this.lastPeriod = res.last_period || [];
+                    this.lastPeriodQty = res.last_period_qty || [];
+                    this.lastPeriodByFruit = res.last_period_by_fruit || {};
+                    this.perFruitDaily = res.per_fruit_daily || {};
                     this.fruits = res.fruits;
+                    if (this.selectedFruit !== 'all' && !this.fruits.some(f => f.fruit === this.selectedFruit)) {
+                        this.selectedFruit = 'all';
+                    }
                     this.insights = res.insights || [];
                     this.referenceEnd = res.reference_end || null;
                     const perFruit = res.run?.metrics?.per_fruit || {};
@@ -314,25 +353,156 @@ function forecastPage() {
             this.running = false;
         },
 
-        drawCharts() {
-            Object.values(this.charts).forEach(c => c.destroy());
-            const labels = this.daily.map(d => d.label);
+        drawLineChart() {
+            const canvas = document.getElementById('forecastLineChart');
+            if (!canvas) return;
+            if (charts.line) {
+                charts.line.destroy();
+                charts.line = null;
+            }
+            Chart.getChart(canvas)?.destroy();
+
+            const isAll = this.selectedFruit === 'all';
+            const rows = isAll ? this.daily : (this.perFruitDaily[this.selectedFruit] || []);
+            const rawActuals = isAll
+                ? (this.chartMetric === 'revenue' ? this.lastPeriod : this.lastPeriodQty)
+                : (this.lastPeriodByFruit[this.selectedFruit]?.[this.chartMetric] || []);
+            const actuals = rows.map((_, i) => Number(rawActuals[i] ?? 0));
+
+            const labels = rows.map(d => String(d.label));
+            const isRev = this.chartMetric === 'revenue';
+            const pred = rows.map(d => Number(isRev ? d.revenue : d.qty) || 0);
+            const lo = rows.map(d => Number(isRev ? d.revenue_lower : d.qty_lower) || 0);
+            const hi = rows.map(d => Number(isRev ? d.revenue_upper : d.qty_upper) || 0);
             const gc = 'rgba(124,58,237,.06)';
-            const pesoTick = v => '₱' + (v >= 1000 ? (v / 1000).toFixed(1) + 'k' : v);
-            const axes = { x: { grid: { display: false }, ticks: { font: { size: 10 }, color: '#9CA3AF' } },
-                           y: { grid: { color: gc }, border: { display: false }, ticks: { font: { size: 10 }, color: '#9CA3AF', callback: pesoTick } } };
+            const fmtTick = v => isRev
+                ? '₱' + (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + 'k' : v)
+                : Number(v).toLocaleString('en-PH', { maximumFractionDigits: 0 }) + ' kg';
+            const fmtVal = v => isRev ? this.peso(v) : (this.num(v) + ' kg');
 
-            this.charts.line = new Chart(document.getElementById('forecastLineChart'), { type: 'line', data: { labels, datasets: [
-                { label: 'Upper 95%', data: this.daily.map(d => d.revenue_upper), borderColor: 'rgba(124,58,237,.25)', backgroundColor: 'rgba(124,58,237,.08)', fill: '+1', tension: .4, pointRadius: 0, borderWidth: 1 },
-                { label: 'Predicted', data: this.daily.map(d => d.revenue), borderColor: '#7C3AED', backgroundColor: 'rgba(124,58,237,.08)', borderWidth: 2.5, fill: false, tension: .4, pointBackgroundColor: '#7C3AED', pointRadius: 4, pointHoverRadius: 7 },
-                { label: 'Lower 95%', data: this.daily.map(d => d.revenue_lower), borderColor: 'rgba(124,58,237,.25)', fill: false, tension: .4, pointRadius: 0, borderWidth: 1 },
-                { label: 'Last recorded ' + this.daily.length + ' days', data: this.lastPeriod, borderColor: '#9CA3AF', borderWidth: 1.5, borderDash: [5, 4], fill: false, tension: .4, pointRadius: 3 },
-            ] }, options: { responsive: true, plugins: { legend: { position: 'top', labels: { font: { size: 11 } } } }, scales: axes } });
+            const datasets = [];
+            if (this.showBand && rows.length) {
+                datasets.push(
+                    {
+                        type: 'line',
+                        label: '95% confidence range',
+                        data: hi,
+                        borderColor: 'rgba(124,58,237,0.18)',
+                        backgroundColor: 'rgba(124,58,237,0.12)',
+                        borderWidth: 0,
+                        fill: '+1',
+                        tension: 0.22,
+                        pointRadius: 0,
+                        pointHitRadius: 0,
+                        order: 2,
+                    },
+                    {
+                        type: 'line',
+                        label: '_lower_hidden',
+                        data: lo,
+                        borderColor: 'transparent',
+                        borderWidth: 0,
+                        fill: false,
+                        tension: 0.22,
+                        pointRadius: 0,
+                        pointHitRadius: 0,
+                        order: 2,
+                    }
+                );
+            }
 
+            datasets.push(
+                {
+                    type: 'line',
+                    label: 'Predicted',
+                    data: pred,
+                    borderColor: '#7C3AED',
+                    backgroundColor: '#7C3AED',
+                    borderWidth: 2.75,
+                    fill: false,
+                    tension: 0.22,
+                    pointBackgroundColor: '#7C3AED',
+                    pointBorderColor: '#FFFFFF',
+                    pointBorderWidth: 1.5,
+                    pointRadius: 4,
+                    pointHoverRadius: 7,
+                    order: 1,
+                },
+                {
+                    type: 'bar',
+                    label: 'Last recorded ' + rows.length + ' days',
+                    data: actuals,
+                    backgroundColor: 'rgba(148,163,184,0.34)',
+                    hoverBackgroundColor: 'rgba(148,163,184,0.52)',
+                    borderColor: 'rgba(100,116,139,0.55)',
+                    borderWidth: 1,
+                    borderRadius: 6,
+                    barPercentage: 0.55,
+                    categoryPercentage: 0.72,
+                    order: 3,
+                }
+            );
+
+            charts.line = new Chart(canvas, {
+                type: 'bar',
+                data: { labels, datasets },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    plugins: {
+                        legend: {
+                            position: 'top',
+                            labels: {
+                                usePointStyle: true,
+                                boxWidth: 10,
+                                font: { size: 11 },
+                                filter: item => !item.text.startsWith('_'),
+                            },
+                        },
+                        tooltip: {
+                            backgroundColor: 'rgba(17,24,39,0.92)',
+                            padding: 10,
+                            cornerRadius: 8,
+                            filter: item => !item.dataset.label.startsWith('_'),
+                            callbacks: {
+                                label: ctx => {
+                                    const i = ctx.dataIndex;
+                                    if (ctx.dataset.label === '95% confidence range') {
+                                        return ' 95% range: ' + fmtVal(lo[i]) + ' – ' + fmtVal(hi[i]);
+                                    }
+                                    if (ctx.dataset.label === 'Predicted') {
+                                        const base = Number(actuals[i] || 0);
+                                        const diff = base > 0 ? ((pred[i] - base) / base * 100) : null;
+                                        const pct = diff == null ? '' : ' (' + (diff >= 0 ? '+' : '') + diff.toFixed(1) + '%)';
+                                        return ' Predicted: ' + fmtVal(pred[i]) + pct;
+                                    }
+                                    return ' ' + ctx.dataset.label + ': ' + fmtVal(ctx.parsed.y);
+                                },
+                            },
+                        },
+                    },
+                    scales: {
+                        x: { grid: { display: false }, ticks: { font: { size: 11 }, color: '#6B7280' } },
+                        y: { beginAtZero: true, grid: { color: gc }, border: { display: false }, ticks: { font: { size: 10.5 }, color: '#9CA3AF', callback: fmtTick } },
+                    },
+                },
+            });
+        },
+
+        drawCharts() {
+            Object.values(charts).forEach(c => c && c.destroy());
+            Object.keys(charts).forEach(k => delete charts[k]);
+            this.drawLineChart();
+
+            const barCanvas = document.getElementById('forecastBarChart');
+            if (!barCanvas) return;
+            Chart.getChart(barCanvas)?.destroy();
+            const gc = 'rgba(124,58,237,.06)';
             const palette = ['#7C3AED','#10B981','#3B82F6','#8B5CF6','#EC4899','#F59E0B','#14B8A6','#EF4444','#6366F1','#84CC16'];
-            this.charts.bar = new Chart(document.getElementById('forecastBarChart'), { type: 'bar', data: { labels: this.fruits.map(f => f.fruit), datasets: [
-                { label: 'Last 7 days (kg/day)', data: this.fruits.map(f => f.current_per_day), backgroundColor: 'rgba(156,163,175,.5)', borderRadius: 6 },
-                { label: 'Predicted (kg/day)', data: this.fruits.map(f => f.predicted_per_day), backgroundColor: this.fruits.map((_, i) => palette[i % palette.length]), borderRadius: 6 },
+            charts.bar = new Chart(barCanvas, { type: 'bar', data: { labels: this.fruits.map(f => f.fruit), datasets: [
+                { label: 'Last 7 days (kg/day)', data: this.fruits.map(f => Number(f.current_per_day) || 0), backgroundColor: 'rgba(156,163,175,.5)', borderRadius: 6 },
+                { label: 'Predicted (kg/day)', data: this.fruits.map(f => Number(f.predicted_per_day) || 0), backgroundColor: this.fruits.map((_, i) => palette[i % palette.length]), borderRadius: 6 },
             ] }, options: { responsive: true, plugins: { legend: { position: 'top', labels: { font: { size: 11 } } } },
                 scales: { x: { grid: { display: false }, ticks: { font: { size: 11 }, color: '#6B7280' } }, y: { grid: { color: gc }, border: { display: false }, ticks: { font: { size: 10 }, color: '#9CA3AF', callback: v => v + ' kg' } } } } });
         },

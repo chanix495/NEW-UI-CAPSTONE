@@ -83,14 +83,36 @@ class ForecastController extends Controller
             return response()->json(['success' => true, 'has_forecast' => false, 'run' => $run, 'weather' => $this->weatherBlock($today)]);
         }
 
-        // Daily totals with revenue confidence band
+        // Compute row revenue consistently against current item prices so bounds always bracket the mean
+        $forecasts = $forecasts->map(function ($r) {
+            $price = $r->price_per_unit !== null ? (float) $r->price_per_unit : 0.0;
+            $qty = (float) $r->predicted_sales_qty;
+            $loQty = min($qty, max(0.0, (float) $r->lower_bound));
+            $hiQty = max($qty, (float) $r->upper_bound);
+            $rev = $price > 0 ? round($qty * $price, 2) : (float) $r->predicted_revenue;
+            $revLo = $price > 0 ? min($rev, round($loQty * $price, 2)) : $rev;
+            $revHi = $price > 0 ? max($rev, round($hiQty * $price, 2)) : $rev;
+
+            $r->qty_norm = $qty;
+            $r->qty_lo_norm = $loQty;
+            $r->qty_hi_norm = $hiQty;
+            $r->rev_norm = $rev;
+            $r->rev_lo_norm = $revLo;
+            $r->rev_hi_norm = $revHi;
+
+            return $r;
+        });
+
+        // Daily totals with revenue and quantity confidence bands
         $daily = $forecasts->groupBy('forecast_date')->map(fn ($rows, $date) => [
             'date' => $date,
             'label' => Carbon::parse($date)->format('D M j'),
-            'qty' => round($rows->sum('predicted_sales_qty'), 2),
-            'revenue' => round($rows->sum('predicted_revenue'), 2),
-            'revenue_lower' => round($rows->sum(fn ($r) => $r->lower_bound * $r->price_per_unit), 2),
-            'revenue_upper' => round($rows->sum(fn ($r) => $r->upper_bound * $r->price_per_unit), 2),
+            'qty' => round($rows->sum('qty_norm'), 2),
+            'qty_lower' => round($rows->sum('qty_lo_norm'), 2),
+            'qty_upper' => round($rows->sum('qty_hi_norm'), 2),
+            'revenue' => round($rows->sum('rev_norm'), 2),
+            'revenue_lower' => round($rows->sum('rev_lo_norm'), 2),
+            'revenue_upper' => round($rows->sum('rev_hi_norm'), 2),
             'temperature' => $this->floatOrNull($rows->first()->temperature),
             'humidity' => $this->floatOrNull($rows->first()->humidity),
             'rainfall' => $this->floatOrNull($rows->first()->rainfall),
@@ -101,17 +123,36 @@ class ForecastController extends Controller
         // Compare with the most recent recorded week: yesterday, or the last day sales were logged
         // (the vendor logbook ends 2024-12-31, so "the last 7 calendar days" would be empty).
         $refEnd = $this->lastSalesDay($today) ?? $today->copy()->subDay();
+        $refDates = collect(range($horizon - 1, 0))->map(fn ($n) => $refEnd->copy()->subDays($n)->toDateString());
         $actuals = $this->dailySales($refEnd->copy()->subDays($horizon - 1), $refEnd);
-        $lastPeriod = collect(range($horizon - 1, 0))->map(fn ($n) => round($actuals['revenue'][$refEnd->copy()->subDays($n)->toDateString()] ?? 0, 2));
+        $lastPeriod = $refDates->map(fn ($d) => round($actuals['revenue'][$d] ?? 0, 2))->values();
+        $lastPeriodQty = $refDates->map(fn ($d) => round($actuals['qty'][$d] ?? 0, 2))->values();
+        $lastPeriodByFruit = collect($actuals['by_fruit'])->map(fn ($item) => [
+            'revenue' => $refDates->map(fn ($d) => round($item['revenue'][$d] ?? 0, 2))->values(),
+            'qty' => $refDates->map(fn ($d) => round($item['qty'][$d] ?? 0, 2))->values(),
+        ])->all();
         $recentQty = $this->recentQtyByItem($refEnd->copy()->addDay(), 7);
+        $seasonProfiles = $this->seasonalProfiles($today->month);
 
-        $fruits = $forecasts->groupBy('fruit_name')->map(function ($rows, $name) use ($recentQty) {
+        $perFruitDaily = $forecasts->groupBy('fruit_name')->map(fn ($rows) => $rows->sortBy('forecast_date')->values()->map(fn ($r) => [
+            'date' => $r->forecast_date,
+            'label' => Carbon::parse($r->forecast_date)->format('D M j'),
+            'qty' => round($r->qty_norm, 2),
+            'qty_lower' => round($r->qty_lo_norm, 2),
+            'qty_upper' => round($r->qty_hi_norm, 2),
+            'revenue' => round($r->rev_norm, 2),
+            'revenue_lower' => round($r->rev_lo_norm, 2),
+            'revenue_upper' => round($r->rev_hi_norm, 2),
+        ])->all())->all();
+
+        $fruits = $forecasts->groupBy('fruit_name')->map(function ($rows, $name) use ($recentQty, $seasonProfiles) {
             $first = $rows->first();
             $current = round(($recentQty[$first->inventory_item_id] ?? 0) / 7, 2);
-            $predicted = round($rows->avg('predicted_sales_qty'), 2);
-            $total = round($rows->sum('predicted_sales_qty'), 2);
+            $predicted = round($rows->avg('qty_norm'), 2);
+            $total = round($rows->sum('qty_norm'), 2);
             $delta = round($predicted - $current, 2);
             $pct = $current > 0 ? $delta / $current * 100 : ($predicted > 0 ? 100 : 0);
+            $season = $seasonProfiles[$first->inventory_item_id] ?? ['label' => 'In Season', 'tone' => 'blue', 'ratio' => null];
 
             return [
                 'fruit' => $name,
@@ -119,14 +160,15 @@ class ForecastController extends Controller
                 'current_per_day' => $current,
                 'predicted_per_day' => $predicted,
                 'predicted_total' => $total,
-                'lower_total' => round($rows->sum('lower_bound'), 2),
-                'upper_total' => round($rows->sum('upper_bound'), 2),
+                'lower_total' => round($rows->sum('qty_lo_norm'), 2),
+                'upper_total' => round($rows->sum('qty_hi_norm'), 2),
                 'delta' => $delta,
                 'trend' => $pct > 5 ? 'up' : ($pct < -5 ? 'down' : 'stable'),
+                'season' => $season,
                 'accuracy' => (float) $first->forecast_accuracy,
                 'model' => $first->model,
                 'stock' => (float) $first->stock_quantity,
-                'recommendation' => $this->stockRecommendation($total, (float) $first->stock_quantity, $pct, $first->unit ?? 'kg'),
+                'recommendation' => $this->stockRecommendation($total, (float) $first->stock_quantity, $pct, $first->unit ?? 'kg', $season['label']),
             ];
         })->sortByDesc('predicted_total')->values();
 
@@ -160,6 +202,9 @@ class ForecastController extends Controller
             ],
             'daily' => $daily,
             'last_period' => $lastPeriod,
+            'last_period_qty' => $lastPeriodQty,
+            'last_period_by_fruit' => $lastPeriodByFruit,
+            'per_fruit_daily' => $perFruitDaily,
             'reference_end' => $refEnd->toDateString(),
             'fruits' => $fruits,
             'weather' => $weather,
@@ -255,7 +300,22 @@ class ForecastController extends Controller
             }
         }
 
-        // 8. Data freshness
+        // 8. Philippine seasonal harvest context for the forecast month
+        $monthName = $today->format('F');
+        $peakFruits = collect($fruits)->filter(fn ($f) => ($f['season']['label'] ?? '') === 'Peak Season')->pluck('fruit');
+        $offFruits = collect($fruits)->filter(fn ($f) => ($f['season']['label'] ?? '') === 'Off-Season')->pluck('fruit');
+        if ($peakFruits->isNotEmpty() || $offFruits->isNotEmpty()) {
+            $parts = [];
+            if ($peakFruits->isNotEmpty()) {
+                $parts[] = 'Peak season in ' . $monthName . ': ' . $peakFruits->take(4)->implode(', ') . ' — expect stronger supply and buyer demand.';
+            }
+            if ($offFruits->isNotEmpty()) {
+                $parts[] = 'Off-season / leaner volume: ' . $offFruits->take(4)->implode(', ') . ' — order cautiously based on supplier availability.';
+            }
+            $add('sales', 'green', $monthName . ' tropical harvest cycle', implode(' ', $parts));
+        }
+
+        // 9. Data freshness
         $gap = $refEnd->diffInDays($today->copy()->subDay());
         if ($gap >= 7) {
             $add('data', 'gray', 'Forecast is based on the sales logbook',
@@ -428,7 +488,7 @@ class ForecastController extends Controller
         ];
     }
 
-    /** Actual daily sales (local dates) between two dates inclusive. */
+    /** Actual daily sales (local dates) between two dates inclusive, overall and per fruit. */
     private function dailySales(Carbon $from, Carbon $to): array
     {
         $offset = Carbon::now(config('services.openweather.timezone'))->format('P');
@@ -436,13 +496,81 @@ class ForecastController extends Controller
 
         $rows = DB::table('sales_transactions as st')
             ->join('sales_items as si', 'si.sale_transaction_id', '=', 'st.id')
+            ->join('inventory_items as ii', 'ii.id', '=', 'si.inventory_item_id')
             ->where('st.type', 'sale')->where('st.status', 'completed')->where('si.quantity', '>', 0)
             ->whereRaw('DATE(CONVERT_TZ(st.created_at, ?, ?)) BETWEEN ? AND ?', [$appOffset, $offset, $from->toDateString(), $to->toDateString()])
-            ->selectRaw('DATE(CONVERT_TZ(st.created_at, ?, ?)) as d, SUM(si.total_amount) as revenue', [$appOffset, $offset])
-            ->groupBy('d')
-            ->pluck('revenue', 'd');
+            ->selectRaw('DATE(CONVERT_TZ(st.created_at, ?, ?)) as d, ii.name as fruit, SUM(si.total_amount) as revenue, SUM(si.quantity) as qty', [$appOffset, $offset])
+            ->groupBy('d', 'ii.name')
+            ->get();
 
-        return ['revenue' => $rows->map(fn ($v) => (float) $v)->all()];
+        $revenue = [];
+        $qty = [];
+        $byFruit = [];
+        foreach ($rows as $row) {
+            $d = (string) $row->d;
+            $f = (string) $row->fruit;
+            $rVal = (float) $row->revenue;
+            $qVal = (float) $row->qty;
+            $revenue[$d] = ($revenue[$d] ?? 0.0) + $rVal;
+            $qty[$d] = ($qty[$d] ?? 0.0) + $qVal;
+            $byFruit[$f]['revenue'][$d] = ($byFruit[$f]['revenue'][$d] ?? 0.0) + $rVal;
+            $byFruit[$f]['qty'][$d] = ($byFruit[$f]['qty'][$d] ?? 0.0) + $qVal;
+        }
+
+        return ['revenue' => $revenue, 'qty' => $qty, 'by_fruit' => $byFruit];
+    }
+
+    /** Classify each fruit's seasonal demand in `$targetMonth` (1..12) from historical sales. */
+    private function seasonalProfiles(int $targetMonth): array
+    {
+        $offset = Carbon::now(config('services.openweather.timezone'))->format('P');
+        $appOffset = Carbon::now(config('app.timezone'))->format('P');
+
+        $dailyRows = DB::table('sales_items as si')
+            ->join('sales_transactions as st', 'st.id', '=', 'si.sale_transaction_id')
+            ->where('st.type', 'sale')->where('st.status', 'completed')->where('si.quantity', '>', 0)
+            ->selectRaw('si.inventory_item_id, DATE(CONVERT_TZ(st.created_at, ?, ?)) as d, SUM(si.quantity) as qty', [$appOffset, $offset])
+            ->groupBy('si.inventory_item_id', 'd')
+            ->get();
+
+        $demoRows = DB::table('forecast_training_samples')
+            ->selectRaw('inventory_item_id, sale_date as d, SUM(quantity) as qty')
+            ->groupBy('inventory_item_id', 'd')
+            ->get();
+
+        $byItemMonth = [];
+        foreach ($dailyRows->concat($demoRows) as $row) {
+            $month = (int) substr((string) $row->d, 5, 2);
+            if ($month < 1 || $month > 12) {
+                continue;
+            }
+            $id = (int) $row->inventory_item_id;
+            $byItemMonth[$id][$month][] = (float) $row->qty;
+        }
+
+        $profiles = [];
+        foreach ($byItemMonth as $id => $months) {
+            if (count($months) < 3 || !isset($months[$targetMonth])) {
+                $profiles[$id] = ['label' => 'Year-Round / New', 'tone' => 'gray', 'ratio' => null];
+                continue;
+            }
+            $monthAvgs = array_map(fn ($vals) => array_sum($vals) / count($vals), $months);
+            $overallAvg = array_sum($monthAvgs) / count($monthAvgs);
+            if ($overallAvg <= 0) {
+                $profiles[$id] = ['label' => 'Year-Round / New', 'tone' => 'gray', 'ratio' => null];
+                continue;
+            }
+            $ratio = $monthAvgs[$targetMonth] / $overallAvg;
+            if ($ratio >= 1.25) {
+                $profiles[$id] = ['label' => 'Peak Season', 'tone' => 'green', 'ratio' => round($ratio, 2)];
+            } elseif ($ratio <= 0.75) {
+                $profiles[$id] = ['label' => 'Off-Season', 'tone' => 'amber', 'ratio' => round($ratio, 2)];
+            } else {
+                $profiles[$id] = ['label' => 'In Season', 'tone' => 'blue', 'ratio' => round($ratio, 2)];
+            }
+        }
+
+        return $profiles;
     }
 
     private function recentQtyByItem(Carbon $today, int $days): array
@@ -461,8 +589,11 @@ class ForecastController extends Controller
             ->all();
     }
 
-    private function stockRecommendation(float $demand, float $stock, float $changePct, string $unit): array
+    private function stockRecommendation(float $demand, float $stock, float $changePct, string $unit, string $seasonLabel = 'In Season'): array
     {
+        if ($seasonLabel === 'Off-Season' && $stock <= 0 && $demand < 5) {
+            return ['text' => 'Off-season: order only if supplied', 'tone' => 'gray'];
+        }
         if ($stock < $demand) {
             $short = ceil($demand - $stock);
             return ['text' => "Restock {$short} {$unit} to cover demand", 'tone' => $stock < $demand / 2 ? 'red' : 'amber'];

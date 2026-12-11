@@ -52,11 +52,34 @@ warnings.simplefilter("ignore", RuntimeWarning)
 
 MIN_HISTORY_DAYS = 28
 MIN_SALES_DAYS = 10
+MIN_ANNUAL_SEASONALITY_DAYS = 270
 HOLDOUT_DAYS = 14
 STALE_AFTER_DAYS = 7  # note in the forecast when no sales were logged for this long
+FEATURE_VERSION = 2
 ORDERS = [(1, 0, 1), (2, 0, 1), (1, 1, 1)]
 SEASONAL_ORDERS = [(1, 0, 1, 7), (0, 1, 1, 7)]
 SARIMAX_DIR = MODEL_DIR / "sarimax"
+
+
+def build_exog(dates):
+    """Annual tropical-harvest Fourier waves + Philippine peak holiday indicator."""
+    idx = pd.DatetimeIndex(dates)
+    doy = idx.day_of_year.to_numpy(dtype=float)
+    month = idx.month.to_numpy()
+    day = idx.day.to_numpy()
+    ph_peak = (
+        ((month == 12) & (day >= 20))
+        | ((month == 1) & (day <= 2))
+        | ((month == 10) & (day >= 30))
+        | ((month == 11) & (day <= 2))
+    ).astype(float)
+    return pd.DataFrame({
+        "sin1": np.sin(2.0 * np.pi * doy / 365.25),
+        "cos1": np.cos(2.0 * np.pi * doy / 365.25),
+        "sin2": np.sin(4.0 * np.pi * doy / 365.25),
+        "cos2": np.cos(4.0 * np.pi * doy / 365.25),
+        "ph_peak": ph_peak,
+    }, index=idx)
 
 
 def load_sales(conn):
@@ -91,25 +114,25 @@ def has_enough_history(series):
     return series.notna().sum() >= MIN_HISTORY_DAYS + HOLDOUT_DAYS and (series > 0).sum() >= MIN_SALES_DAYS
 
 
-def build_model(y, order, seasonal_order):
+def build_model(y, order, seasonal_order, exog=None):
     return SARIMAX(
-        y, order=tuple(order), seasonal_order=tuple(seasonal_order),
+        y, exog=exog, order=tuple(order), seasonal_order=tuple(seasonal_order),
         trend="c" if order[1] == 0 and seasonal_order[1] == 0 else "n",
         enforce_stationarity=False, enforce_invertibility=False,
     )
 
 
-def fit(y, order, seasonal_order):
-    return build_model(y, order, seasonal_order).fit(disp=False, maxiter=200)
+def fit(y, order, seasonal_order, exog=None):
+    return build_model(y, order, seasonal_order, exog=exog).fit(disp=False, maxiter=200)
 
 
-def select_order(y):
+def select_order(y, exog=None):
     """Lowest-AIC candidate; returns (order, seasonal_order, fitted results)."""
     best = None
     for order in ORDERS:
         for seasonal in SEASONAL_ORDERS:
             try:
-                res = fit(y, order, seasonal)
+                res = fit(y, order, seasonal, exog=exog)
             except Exception:
                 continue
             if not np.isfinite(res.params).all():
@@ -123,10 +146,11 @@ def select_order(y):
     return best
 
 
-def evaluate(res, y, test_days):
+def evaluate(res, y, test_days, exog=None):
     """Score a fit (trained before test_days) on the holdout days; gap days in between are skipped."""
     horizon = y.index[(y.index >= test_days[0]) & (y.index <= test_days[-1])]
-    fc = res.get_forecast(len(horizon))
+    fc_exog = exog.loc[horizon] if exog is not None else None
+    fc = res.get_forecast(len(horizon), exog=fc_exog)
     raw_pred = pd.Series(fc.predicted_mean.to_numpy(), index=horizon).loc[test_days].to_numpy()
     if not np.isfinite(raw_pred).all():
         raise ValueError("SARIMA produced non-finite holdout predictions")
@@ -163,19 +187,34 @@ def trim_trailing_gap(y):
     return y.loc[:last] if last is not None else y
 
 
+def _fit_with_holdout(y, test_days, exog):
+    train = y.index < test_days[0]
+    train_exog = exog.loc[train] if exog is not None else None
+    order, seasonal, res_train = select_order(y[train], exog=train_exog)
+    metrics = evaluate(res_train, y, test_days, exog=exog)
+    res = fit(y, order, seasonal, exog=exog)
+    if not np.isfinite(res.params).all() or not res.mle_retvals.get("converged", True):
+        raise ValueError("SARIMAX full-history fit did not converge to finite parameters")
+    return order, seasonal, metrics, res
+
+
 def refit_item(item_id, y):
     """Re-estimate one fruit's model on its full history and save it. Runs in a worker process."""
     y = trim_trailing_gap(y)
     test_days = y.dropna().index[-HOLDOUT_DAYS:]
-    train = y.index < test_days[0]
-    order, seasonal, res_train = select_order(y[train])
-    metrics = evaluate(res_train, y, test_days)
-
-    res = fit(y, order, seasonal)
-    if not np.isfinite(res.params).all() or not res.mle_retvals.get("converged", True):
-        raise ValueError("SARIMA full-history fit did not converge to finite parameters")
+    use_seasonality = bool(y.notna().sum() >= MIN_ANNUAL_SEASONALITY_DAYS)
+    if use_seasonality:
+        try:
+            order, seasonal, metrics, res = _fit_with_holdout(y, test_days, build_exog(y.index))
+        except Exception:
+            use_seasonality = False
+            order, seasonal, metrics, res = _fit_with_holdout(y, test_days, None)
+    else:
+        order, seasonal, metrics, res = _fit_with_holdout(y, test_days, None)
 
     meta = {
+        "feature_version": FEATURE_VERSION,
+        "uses_seasonality": use_seasonality,
         "order": list(order), "seasonal_order": list(seasonal), "aic": round(float(res.aic), 2),
         "params": {name: float(v) for name, v in res.params.items()},
         "metrics": metrics, "uses_weather": False,
@@ -192,14 +231,18 @@ def load_model(item_id):
     if not path.exists():
         return None
     meta = json.loads(path.read_text(encoding="utf-8"))
-    # Models saved by the old weather-driven version need a refit
-    return meta if meta.get("uses_weather") is False else None
+    # Models saved by older versions without seasonal calendar features need a refit
+    if meta.get("uses_weather") is not False or meta.get("feature_version") != FEATURE_VERSION:
+        return None
+    return meta
 
 
 def valid_model(meta, series):
-    """Reject missing, weather-driven, or numerically unstable saved fits so they are retrained."""
+    """Reject missing, outdated, or numerically unstable saved fits so they are retrained."""
     try:
-        if not meta or meta.get("uses_weather") is not False:
+        if not meta or meta.get("uses_weather") is not False or meta.get("feature_version") != FEATURE_VERSION:
+            return False
+        if "uses_seasonality" not in meta:
             return False
         metrics = meta["metrics"]
         scale = max(float(series.quantile(0.99)), 1.0)
@@ -214,11 +257,14 @@ def valid_model(meta, series):
         return False
 
 
-def forecast_item(meta, y, horizon):
+def forecast_item(meta, y, future_dates):
     """Filter the latest history with the saved parameters (no re-estimation) and forecast."""
-    model = build_model(y, meta["order"], meta["seasonal_order"])
+    use_seasonality = bool(meta.get("uses_seasonality"))
+    exog_hist = build_exog(y.index) if use_seasonality else None
+    exog_fut = build_exog(future_dates) if use_seasonality else None
+    model = build_model(y, meta["order"], meta["seasonal_order"], exog=exog_hist)
     current = model.filter(pd.Series(meta["params"])[model.param_names].to_numpy())
-    fc = current.get_forecast(horizon)
+    fc = current.get_forecast(len(future_dates), exog=exog_fut)
     pred = np.clip(fc.predicted_mean.to_numpy(), 0, None)
     ci = np.clip(fc.conf_int(alpha=0.05).to_numpy(), 0, None)
     return pred, ci[:, 0], ci[:, 1]
@@ -301,14 +347,16 @@ def main():
             meta = load_model(item_id)
             if meta is None:
                 raise RuntimeError("no saved model")
-            mean, lo, hi = forecast_item(meta, series, len(future_dates))
+            mean, lo, hi = forecast_item(meta, series, future_dates)
             accuracy = meta["metrics"]["accuracy"]
             last_sale = series.dropna().index[-1]
             per_fruit[name] = {**meta["metrics"], "order": meta["order"], "seasonal_order": meta["seasonal_order"],
                                "aic": meta["aic"], "trained_through": meta["trained_through"],
                                "fitted_at": meta["fitted_at"], "refitted": item_id in refitted,
+                               "uses_seasonality": bool(meta.get("uses_seasonality")),
                                "last_recorded_day": str(last_sale.date())}
-            note = (f"SARIMA{tuple(meta['order'])}x{tuple(meta['seasonal_order'])} AIC={meta['aic']}, "
+            season_tag = " + PH annual seasonality" if meta.get("uses_seasonality") else ""
+            note = (f"SARIMAX{tuple(meta['order'])}x{tuple(meta['seasonal_order'])}{season_tag} AIC={meta['aic']}, "
                     f"trained through {meta['trained_through']}")
             gap = (history_end - last_sale).days
             if gap >= STALE_AFTER_DAYS:
@@ -328,6 +376,9 @@ def main():
             mean = np.clip(mean, 0, forecast_limit)
             lo = np.clip(lo, 0, forecast_limit)
             hi = np.clip(hi, 0, forecast_limit)
+
+        lo = np.minimum(lo, mean)
+        hi = np.maximum(hi, mean)
 
         for i, d in enumerate(future_dates):
             w = fut_weather.iloc[i]
